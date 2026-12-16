@@ -48,8 +48,9 @@ jobs:
           unzip -q "$RUNNER_TEMP/gen.zip" -d gen
           n=$(ls gen/*.c | wc -l)
           echo "gen/: $n C files"
-          if [ "$n" -lt 300 ]; then
-            echo "::error::gen.zip looks incomplete (expected 384+ .c files for the exe alone)."
+          # lifter defaults: 64 exe + 24 d3dx9 + 24 d3dc files (+1 table each) = 115
+          if [ "$n" -lt 100 ]; then
+            echo "::error::gen.zip looks incomplete (expected ~115 .c files)."
             exit 1
           fi
 

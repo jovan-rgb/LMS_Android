@@ -123,7 +123,14 @@ jobs:
           done
           n=$(ls gen/*.c | wc -l)
           echo "gen/: $n C files"
-          if [ "$n" -lt 300 ]; then
+          # lifter defaults: 64 exe + 24 d3dx9 + 24 d3dc files (+1 table each) = 115
+          for m in exe d3dx9 d3dc; do
+            c=$(ls gen/${m}_*.c | wc -l)
+            echo "$m: $c C files"
+            if [ "$m" = exe ] && [ "$c" -lt 60 ]; then echo "::error::exe module looks incomplete ($c files)."; exit 1; fi
+            if [ "$m" != exe ] && [ "$c" -lt 20 ]; then echo "::error::$m module looks incomplete ($c files)."; exit 1; fi
+          done
+          if [ "$n" -lt 100 ]; then
             echo "::error::Packed gen looks incomplete."
             exit 1
           fi
