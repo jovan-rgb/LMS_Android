@@ -64,10 +64,9 @@ jobs:
         run: python3 -m pip install --quiet capstone==5.0.9 pefile==2024.8.26
 
       - name: Discover functions (slow, hours on the exe)
-        env:
-          GAME: ${{ env.RUNNER_TEMP }}/GAME
         run: |
           set -e
+          GAME="$RUNNER_TEMP/GAME"
           if [ -n "${{ matrix.base }}" ]; then
             (cd tools && python3 discover.py "$GAME/${{ matrix.file }}" "$GITHUB_WORKSPACE/analysis/${{ matrix.json }}" "${{ matrix.base }}")
           else
@@ -75,10 +74,9 @@ jobs:
           fi
 
       - name: Lift to C
-        env:
-          GAME: ${{ env.RUNNER_TEMP }}/GAME
         run: |
           set -e
+          GAME="$RUNNER_TEMP/GAME"
           if [ -n "${{ matrix.base }}" ]; then
             python3 tools/lift.py "$GAME/${{ matrix.file }}" "analysis/${{ matrix.json }}" gen "${{ matrix.prefix }}" "${{ matrix.base }}"
           else
