@@ -1,0 +1,97 @@
+name: Build APK
+
+# Builds the Android APK in CI and attaches it to a release.
+# The recompiled game sources (gen/) are derived from the user's own copy
+# of the game, so they are not in this repo: they live as gen.zip in the
+# release of the private LMS_Android-gen repo (same owner) and are fetched
+# with the GEN_DOWNLOAD_TOKEN secret. Nothing from the game is committed.
+on:
+  workflow_dispatch:
+    inputs:
+      gen_tag:
+        description: Tag of the gen.zip release in the private gen repo
+        required: true
+        default: "gen-v0.2.7"
+      attach_to:
+        description: Release tag in this repo to attach the APK to (empty = artifact only)
+        required: false
+        default: "v0.2.7"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      GEN_REPO: ${{ github.repository_owner }}/LMS_Android-gen
+      GEN_TAG: ${{ inputs.gen_tag }}
+      ATTACH_TO: ${{ inputs.attach_to }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch generated sources (gen.zip)
+        env:
+          GH_TOKEN: ${{ secrets.GEN_DOWNLOAD_TOKEN }}
+        run: |
+          set -e
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::GEN_DOWNLOAD_TOKEN secret is not set (see workflow header)."
+            exit 1
+          fi
+          gh release download "$GEN_TAG" -R "$GEN_REPO" -p gen.zip -D "$RUNNER_TEMP" --clobber
+          mkdir -p gen
+          unzip -q "$RUNNER_TEMP/gen.zip" -d gen
+          n=$(ls gen/*.c | wc -l)
+          echo "gen/: $n C files"
+          if [ "$n" -lt 300 ]; then
+            echo "::error::gen.zip looks incomplete (expected 384+ .c files for the exe alone)."
+            exit 1
+          fi
+
+      - name: Set up Java 17 (Gradle 8.1.1 breaks on newer JDKs)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, CMake and NDK 29
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 cmake;3.22.1 ndk;29.0.14206865"
+
+      - name: Accept licenses (idempotent)
+        run: yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Build APK (30-90 min, ~430 generated files)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug -PndkVersion=29.0.14206865 --stacktrace
+
+      - name: Collect APK
+        run: |
+          set -e
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          VER="${ATTACH_TO:-0.2.7}"; VER="${VER#v}"
+          cp "$APK" "$RUNNER_TEMP/LegoMarvel-$VER.apk"
+          ls -lh "$RUNNER_TEMP/LegoMarvel-$VER.apk"
+          echo "APK_OUT=$RUNNER_TEMP/LegoMarvel-$VER.apk" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LegoMarvel-APK
+          path: ${{ env.APK_OUT }}
+
+      - name: Attach APK to release
+        if: inputs.attach_to != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$ATTACH_TO" "$APK_OUT" --clobber
