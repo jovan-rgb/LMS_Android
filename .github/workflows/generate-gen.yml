@@ -1,0 +1,135 @@
+name: Generate gen
+
+# Runs the recompilation pipeline (tools/discover.py + tools/lift.py) on a
+# GitHub runner, once per module in parallel. Inputs (the exe and the two
+# DLLs from the owner's own game copy) and outputs (per-module zips, then
+# gen.zip) live only in the private LMS_Android-gen repo releases - the
+# game-derived code is never committed to this public repo. After this
+# workflow, dispatch "Build APK" to compile the final APK from gen.zip.
+on:
+  workflow_dispatch:
+    inputs:
+      gen_tag:
+        description: Tag in the private gen repo for the outputs
+        required: true
+        default: "gen-v0.2.7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: generate-gen
+
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mod: exe
+            file: LEGOMARVEL.exe
+            json: functions.json
+            prefix: exe
+            base: ""
+          - mod: d3dx9
+            file: d3dx9_43.dll
+            json: functions_d3dx.json
+            prefix: d3dx9
+            base: "08000000"
+          - mod: d3dc
+            file: D3DCompiler_43.dll
+            json: functions_d3dc.json
+            prefix: d3dc
+            base: "09000000"
+    env:
+      GEN_REPO: ${{ github.repository_owner }}/LMS_Android-gen
+      GEN_TAG: ${{ inputs.gen_tag }}
+      LIFT_GAME: marvel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch build inputs from private repo
+        env:
+          GH_TOKEN: ${{ secrets.GEN_DOWNLOAD_TOKEN }}
+        run: |
+          set -e
+          gh release download inputs-v1 -R "$GEN_REPO" -p inputs.zip -D "$RUNNER_TEMP" --clobber
+          mkdir -p "$RUNNER_TEMP/GAME" analysis gen
+          unzip -q "$RUNNER_TEMP/inputs.zip" -d "$RUNNER_TEMP/GAME"
+          ls -lh "$RUNNER_TEMP/GAME"
+
+      - name: Install lifter dependencies
+        run: python3 -m pip install --quiet capstone==5.0.9 pefile==2024.8.26
+
+      - name: Discover functions (slow, hours on the exe)
+        env:
+          GAME: ${{ env.RUNNER_TEMP }}/GAME
+        run: |
+          set -e
+          if [ -n "${{ matrix.base }}" ]; then
+            (cd tools && python3 discover.py "$GAME/${{ matrix.file }}" "$GITHUB_WORKSPACE/analysis/${{ matrix.json }}" "${{ matrix.base }}")
+          else
+            (cd tools && python3 discover.py "$GAME/${{ matrix.file }}" "$GITHUB_WORKSPACE/analysis/${{ matrix.json }}")
+          fi
+
+      - name: Lift to C
+        env:
+          GAME: ${{ env.RUNNER_TEMP }}/GAME
+        run: |
+          set -e
+          if [ -n "${{ matrix.base }}" ]; then
+            python3 tools/lift.py "$GAME/${{ matrix.file }}" "analysis/${{ matrix.json }}" gen "${{ matrix.prefix }}" "${{ matrix.base }}"
+          else
+            python3 tools/lift.py "$GAME/${{ matrix.file }}" "analysis/${{ matrix.json }}" gen "${{ matrix.prefix }}"
+          fi
+          if [ "${{ matrix.mod }}" = "exe" ]; then
+            python3 tools/patch_gen.py gen
+          fi
+          ls gen | head
+          echo "files: $(ls gen/${{ matrix.prefix }}_*.c | wc -l) C for ${{ matrix.prefix }}"
+
+      - name: Upload module zip to private repo
+        env:
+          GH_TOKEN: ${{ secrets.GEN_DOWNLOAD_TOKEN }}
+        run: |
+          set -e
+          (cd gen && zip -q "$RUNNER_TEMP/${{ matrix.prefix }}.zip" ${{ matrix.prefix }}_*.c funcs_${{ matrix.prefix }}.h)
+          ls -lh "$RUNNER_TEMP/${{ matrix.prefix }}.zip"
+          for i in 1 2 3 4 5; do
+            gh release create "$GEN_TAG" -R "$GEN_REPO" --title "Generated sources $GEN_TAG" \
+              --notes "Per-module recompiled sources (exe.zip, d3dx9.zip, d3dc.zip) and packed gen.zip, built by the generate-gen workflow from the owner's own game files. Private - do not redistribute." >/dev/null 2>&1 && break
+            gh release view "$GEN_TAG" -R "$GEN_REPO" >/dev/null 2>&1 && break
+            sleep 5
+          done
+          gh release upload "$GEN_TAG" "$RUNNER_TEMP/${{ matrix.prefix }}.zip" -R "$GEN_REPO" --clobber
+
+  pack:
+    needs: gen
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GEN_REPO: ${{ github.repository_owner }}/LMS_Android-gen
+      GEN_TAG: ${{ inputs.gen_tag }}
+    steps:
+      - name: Pack all modules into gen.zip
+        env:
+          GH_TOKEN: ${{ secrets.GEN_DOWNLOAD_TOKEN }}
+        run: |
+          set -e
+          mkdir -p gen
+          for m in exe d3dx9 d3dc; do
+            gh release download "$GEN_TAG" -R "$GEN_REPO" -p "$m.zip" -D "$RUNNER_TEMP" --clobber
+            unzip -q -o "$RUNNER_TEMP/$m.zip" -d gen
+          done
+          n=$(ls gen/*.c | wc -l)
+          echo "gen/: $n C files"
+          if [ "$n" -lt 300 ]; then
+            echo "::error::Packed gen looks incomplete."
+            exit 1
+          fi
+          (cd gen && zip -rq "$RUNNER_TEMP/gen.zip" .)
+          ls -lh "$RUNNER_TEMP/gen.zip"
+          gh release upload "$GEN_TAG" "$RUNNER_TEMP/gen.zip" -R "$GEN_REPO" --clobber
+          echo "gen.zip ready - dispatch the Build APK workflow next."
