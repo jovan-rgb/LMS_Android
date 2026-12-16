@@ -2,7 +2,7 @@
 # Regenerates gen/ (recompiled C) from your own LEGO Marvel Super Heroes files.
 # Usage: tools/regen_gen.sh GAME_DIR
 # GAME_DIR must contain LEGOMARVEL.exe, D3DX9_43.dll and D3DCompiler_43.dll
-# (the DLLs may be in GAME_DIR/redist). See docs/GAME_FILES.md.
+# (the DLLs may be in GAME_DIR/redist). See README, "Game files you need".
 # Needs Python 3.10+: pip install capstone==5.0.9 pefile==2024.8.26
 set -e
 G=$(cd "${1:?usage: tools/regen_gen.sh GAME_DIR}" && pwd)

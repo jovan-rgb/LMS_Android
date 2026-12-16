@@ -316,7 +316,12 @@ SHIM(SetThreadExecutionState) { RET(0x80000000u, 1); }
 SHIM(Sleep) {
     uint32_t ms = ARG(0);
     if (ms == 0) sched_yield();
-    else usleep(ms * 1000);
+    else {
+        /* usleep takes useconds_t: sleep in <=1s chunks so ms*1000 cannot
+         * wrap for large values (Sleep(INFINITE) included). */
+        while (ms > 1000) { usleep(1000 * 1000); ms -= 1000; }
+        usleep(ms * 1000);
+    }
     RET(0, 1);
 }
 

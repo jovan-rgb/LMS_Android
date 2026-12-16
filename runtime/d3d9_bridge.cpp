@@ -14,6 +14,7 @@ bool bc_lock(void *tex, uint32_t sub, uint32_t w, uint32_t h, const RECT *r, DWO
 bool bc_unlock(void *tex, uint32_t sub);
 bool bc_surface_target(void *surf, void **tex, uint32_t *sub);
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <map>
@@ -22,13 +23,18 @@ bool bc_surface_target(void *surf, void **tex, uint32_t *sub);
 namespace {
 struct IfaceInfo { const char *name = nullptr; uint32_t vtbl = 0; };
 IfaceInfo g_ifaces[64];
-std::recursive_mutex g_lock;
+/* Registry lock: lookups (com_host, taken by nearly every COM call) run
+ * concurrently under a shared lock; only wrap/forget take it exclusively.
+ * A plain exclusive mutex here serialised every D3D call from every
+ * guest thread, render and shader-compile threads included. */
+std::shared_mutex g_lock;
 std::unordered_map<void *, uint32_t> g_host_to_guest;
 std::vector<void *> g_objs{nullptr};
 std::vector<uint32_t> g_free_ids;
 }
 
 void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
+    std::unique_lock<std::shared_mutex> l(g_lock);
     uint32_t vt = gmalloc(4 * n);
     for (int i = 0; i < n; i++) {
         char buf[96];
@@ -42,14 +48,14 @@ void com_register_iface(int iface, const char *name, const ShimFn *fns, int n) {
 void *com_host(uint32_t g) {
     if (!g) return nullptr;
     uint32_t id = M32(g + 4);
-    std::lock_guard<std::recursive_mutex> l(g_lock);
+    std::shared_lock<std::shared_mutex> l(g_lock);
     if (id >= g_objs.size()) rt_fatal("bad guest COM object %08x", g);
     return g_objs[id];
 }
 
 uint32_t com_wrap(void *host, int iface) {
     if (!host) return 0;
-    std::lock_guard<std::recursive_mutex> l(g_lock);
+    std::unique_lock<std::shared_mutex> l(g_lock);
     auto it = g_host_to_guest.find(host);
     // A texture level's surface shares its container's refcount, so its
     // wrapper is never forgotten; when the host address is reused by an
@@ -74,7 +80,7 @@ uint32_t com_wrap(void *host, int iface) {
 }
 
 static void com_forget(uint32_t g) {
-    std::lock_guard<std::recursive_mutex> l(g_lock);
+    std::unique_lock<std::shared_mutex> l(g_lock);
     uint32_t id = M32(g + 4);
     void *h = g_objs[id];
     shadow_forget(h);

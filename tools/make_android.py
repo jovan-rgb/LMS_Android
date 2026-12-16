@@ -20,7 +20,7 @@ import sys
 SDL, DXVK, DXVK_BUILD = sys.argv[1:4]
 PORT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(PORT, "android")
-PKG = "com.tj.legobatman"
+PKG = "com.tj.legomarvel"
 
 
 def write(rel, text):
@@ -51,9 +51,9 @@ for d in os.listdir(os.path.join(ap, "app/src/main/res")):
 copytree(os.path.join(ap, "app/src/main/java/org"), "app/src/main/java/org")
 os.chmod(os.path.join(OUT, "gradlew"), 0o755)
 
-write("settings.gradle", "rootProject.name = 'LegoBatman'\ninclude ':app'\n")
+write("settings.gradle", "rootProject.name = 'LegoMarvel'\ninclude ':app'\n")
 write("app/src/main/res/values/strings.xml",
-      '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">LEGO Batman</string>\n</resources>\n')
+      '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">LEGO Marvel Super Heroes</string>\n</resources>\n')
 
 write("app/build.gradle", """apply plugin: 'com.android.application'
 
@@ -65,8 +65,8 @@ android {
         applicationId "%(pkg)s"
         minSdkVersion 28
         targetSdkVersion 34
-        versionCode 1
-        versionName "0.1"
+        versionCode 18
+        versionName "0.2.7"
         externalNativeBuild {
             cmake {
                 arguments "-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-28"
@@ -105,7 +105,7 @@ dependencies {
 
 write("app/src/main/AndroidManifest.xml", """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    android:versionCode="1" android:versionName="0.1" android:installLocation="auto">
+    android:versionCode="18" android:versionName="0.2.7" android:installLocation="auto">
     <uses-feature android:glEsVersion="0x00020000" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -115,7 +115,7 @@ write("app/src/main/AndroidManifest.xml", """<?xml version="1.0" encoding="utf-8
         android:allowBackup="false" android:hardwareAccelerated="true"
         android:largeHeap="true" android:extractNativeLibs="true"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
-        <activity android:name="LegoBatmanActivity" android:label="@string/app_name"
+        <activity android:name="LegoMarvelActivity" android:label="@string/app_name"
             android:alwaysRetainTaskState="true" android:launchMode="singleInstance"
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
@@ -129,11 +129,11 @@ write("app/src/main/AndroidManifest.xml", """<?xml version="1.0" encoding="utf-8
 </manifest>
 """)
 
-write("app/src/main/java/%s/LegoBatmanActivity.java" % PKG.replace(".", "/"), """package %s;
+write("app/src/main/java/%s/LegoMarvelActivity.java" % PKG.replace(".", "/"), """package %s;
 
 import org.libsdl.app.SDLActivity;
 
-public class LegoBatmanActivity extends SDLActivity {
+public class LegoMarvelActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] { "SDL2", "dxvk_d3d9", "main" };
@@ -180,7 +180,7 @@ target_link_libraries(dxvk_d3d9 PRIVATE SDL2 vulkan $<$<BOOL:${ANDROID}>:log>)
 """ % "\n    ".join(sorted(srcs)))
 
 write("app/jni/CMakeLists.txt", """cmake_minimum_required(VERSION 3.18)
-project(legobatman C CXX)
+project(legomarvel C CXX)
 set(CMAKE_CXX_STANDARD 17)
 # Each recompiled file needs 1-2 GB of RAM to compile; cap parallel jobs.
 set(LB_GEN_JOBS 3 CACHE STRING "parallel compiles of recompiled code")
@@ -195,20 +195,27 @@ add_subdirectory(game)
 """)
 
 write("app/jni/game/CMakeLists.txt", """# The game: host runtime + recompiled code from port/runtime and port/gen.
+# (Kept in sync with android/app/jni/game/CMakeLists.txt.)
 get_filename_component(PORT ${CMAKE_CURRENT_SOURCE_DIR}/../../../.. ABSOLUTE)
 file(GLOB GEN_SRC ${PORT}/gen/*.c)
+if(NOT GEN_SRC)
+    message(FATAL_ERROR
+        "No recompiled sources in ${PORT}/gen. Generate them first with "
+        "tools/regen_gen.sh <game dir> (see README, '1.1 Generate the recompiled code').")
+endif()
 file(GLOB RT_SRC ${PORT}/runtime/*.c)
 file(GLOB RT_CXX ${PORT}/runtime/*.cpp)
 
 add_library(lbgen OBJECT ${GEN_SRC})
 set_property(TARGET lbgen PROPERTY JOB_POOL_COMPILE gen)
 target_include_directories(lbgen PRIVATE ${PORT}/runtime ${PORT}/gen)
+target_compile_definitions(lbgen PRIVATE GAME_MARVEL)
 target_compile_options(lbgen PRIVATE -std=gnu11 -O1 -g0 -fno-strict-aliasing -fwrapv -w -fPIC)
 
 add_library(main SHARED ${RT_SRC} ${RT_CXX} $<TARGET_OBJECTS:lbgen>)
 target_include_directories(main PRIVATE ${PORT}/runtime ${PORT}/gen ../sdlinc
     ../dxvk/include/native/directx ../dxvk/include/native/windows ../dxvk/include/native)
-target_compile_definitions(main PRIVATE DXVK_NATIVE)
+target_compile_definitions(main PRIVATE DXVK_NATIVE GAME_MARVEL)
 target_compile_options(main PRIVATE -O2 -fno-strict-aliasing -fwrapv -Wno-everything
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11>)
 target_link_libraries(main PRIVATE SDL2 dxvk_d3d9 m $<$<BOOL:${ANDROID}>:log>)

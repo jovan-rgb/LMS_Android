@@ -1,6 +1,7 @@
 /* Indirect call/jump dispatch, host<->guest call bridging, and traps. */
 #include "rt.h"
 #include "rt_table.h"
+#include <stdatomic.h>
 #include <string.h>
 #include <time.h>
 
@@ -8,31 +9,69 @@ unsigned rt_module_count(unsigned m);
 
 #define MAX_THUNKS 8192
 static struct { ShimFn fn; const char *name; } g_thunks[MAX_THUNKS];
-static uint32_t g_nthunks;
+static _Atomic uint32_t g_nthunks;
 static pthread_mutex_t g_thunk_lock = PTHREAD_MUTEX_INITIALIZER;
 
 uint32_t rt_thunk(ShimFn fn, const char *name) {
     pthread_mutex_lock(&g_thunk_lock);
-    if (g_nthunks >= MAX_THUNKS) rt_fatal("out of thunks");
-    uint32_t i = g_nthunks++;
+    uint32_t i = atomic_load_explicit(&g_nthunks, memory_order_relaxed);
+    if (i >= MAX_THUNKS) rt_fatal("out of thunks");
     g_thunks[i].fn = fn;
     g_thunks[i].name = name;
+    /* publish the slot only after its contents are written */
+    atomic_store_explicit(&g_nthunks, i + 1, memory_order_release);
     pthread_mutex_unlock(&g_thunk_lock);
     return GUEST_THUNK_BASE + i * 4;
 }
 
 const char *rt_thunk_name(uint32_t a) {
-    if (a >= GUEST_THUNK_BASE && (a - GUEST_THUNK_BASE) / 4 < g_nthunks) return g_thunks[(a - GUEST_THUNK_BASE) / 4].name;
+    uint32_t n = atomic_load_explicit(&g_nthunks, memory_order_acquire);
+    if (a >= GUEST_THUNK_BASE && (a - GUEST_THUNK_BASE) / 4 < n) return g_thunks[(a - GUEST_THUNK_BASE) / 4].name;
     return NULL;
 }
 
-/* Small direct-mapped cache in front of the sorted function table. */
+/* Small direct-mapped cache in front of the sorted function table.
+ * Guest threads on several cores resolve indirect calls at once, so each
+ * entry carries a seqlock sequence number: odd while a fill is writing
+ * addr/fn, even when stable. Readers stay lock-free; a torn read (one
+ * function's address paired with another's code pointer, which used to
+ * crash as "no recompiled code" or run the wrong function) is detected
+ * by the sequence check and falls back to the table search. Fills are
+ * serialised by g_cache_lock, which only the slow path ever takes. */
 #define CACHE_BITS 14
-static struct { uint32_t addr; GuestFn fn; } g_cache[1 << CACHE_BITS];
+typedef struct {
+    _Atomic uint32_t seq;
+    _Atomic uint32_t addr;
+    _Atomic GuestFn fn;
+} CacheEntry;
+static CacheEntry g_cache[1 << CACHE_BITS];
+static pthread_mutex_t g_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static GuestFn cache_get(unsigned h, uint32_t a) {
+    CacheEntry *e = &g_cache[h];
+    uint32_t s1 = atomic_load_explicit(&e->seq, memory_order_acquire);
+    if (s1 & 1) return NULL; /* a fill is in progress */
+    uint32_t ea = atomic_load_explicit(&e->addr, memory_order_relaxed);
+    GuestFn ef = atomic_load_explicit(&e->fn, memory_order_relaxed);
+    uint32_t s2 = atomic_load_explicit(&e->seq, memory_order_acquire);
+    if (s1 == s2 && ea == a) return ef; /* NULL (empty entry) also falls through */
+    return NULL;
+}
+
+static void cache_put(unsigned h, uint32_t a, GuestFn fn) {
+    CacheEntry *e = &g_cache[h];
+    pthread_mutex_lock(&g_cache_lock);
+    atomic_fetch_add_explicit(&e->seq, 1, memory_order_acq_rel); /* -> odd: writing */
+    atomic_store_explicit(&e->addr, a, memory_order_relaxed);
+    atomic_store_explicit(&e->fn, fn, memory_order_relaxed);
+    atomic_fetch_add_explicit(&e->seq, 1, memory_order_release); /* -> even: stable */
+    pthread_mutex_unlock(&g_cache_lock);
+}
 
 static GuestFn lookup(uint32_t a) {
     unsigned h = (a ^ (a >> 13)) & ((1 << CACHE_BITS) - 1);
-    if (g_cache[h].addr == a && g_cache[h].fn) return g_cache[h].fn;
+    GuestFn hit = cache_get(h, a);
+    if (hit) return hit;
     for (unsigned m = 0; m < g_nmodules; m++) {
         const FnEntry *t = g_modules[m].table;
         unsigned n = rt_module_count(m);
@@ -44,8 +83,7 @@ static GuestFn lookup(uint32_t a) {
             else hi = mid;
         }
         if (lo < n && t[lo].addr == a) {
-            g_cache[h].addr = a;
-            g_cache[h].fn = t[lo].fn;
+            cache_put(h, a, t[lo].fn);
             return t[lo].fn;
         }
     }
@@ -55,7 +93,7 @@ static GuestFn lookup(uint32_t a) {
 void rt_call(CPU *c, uint32_t t) {
     if (t >= GUEST_THUNK_BASE) {
         uint32_t i = (t - GUEST_THUNK_BASE) / 4;
-        if (i < g_nthunks) {
+        if (i < atomic_load_explicit(&g_nthunks, memory_order_acquire)) {
             TRACE("-> %s", g_thunks[i].name);
             if (!g_thunks[i].fn)
                 rt_fatal("unimplemented import %s (called from %08x)", g_thunks[i].name, M32(c->r[4]));

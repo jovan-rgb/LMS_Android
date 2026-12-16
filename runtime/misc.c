@@ -88,7 +88,13 @@ static void *timer_main(void *arg) {
     CPU *c = rt_new_cpu();
     rt_thread_init(c);
     do {
-        usleep(t->delay * 1000);
+        uint32_t left = t->delay;
+        while (left) { /* chunked: delay*1000 must not wrap useconds_t */
+            uint32_t chunk = left > 1000 ? 1000 : left;
+            usleep(chunk * 1000);
+            left -= chunk;
+            if (t->stop) break;
+        }
         if (t->stop) break;
         if (t->flags & 0x30) {
             /* TIME_CALLBACK_EVENT_SET / _PULSE: cb is an event handle. A pulse

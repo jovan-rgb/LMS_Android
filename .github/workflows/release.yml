@@ -1,0 +1,126 @@
+name: Release
+
+# Publishes a GitHub Release for a version tag (v0.2.7, ...). Push a tag
+# normally; or run manually with an explicit tag. The release is source
+# based: the APK is built locally from the user's own game files (gen/
+# comes from tools/regen_gen.sh, see README) and cannot be produced here.
+# If dist/*.apk exists in the workspace it is attached automatically;
+# otherwise attach a locally built APK with:
+#   gh release upload vX.Y.Z LegoMarvel-X.Y.Z.apk
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release (created on the default branch if missing)
+        required: true
+        default: "v0.2.7"
+      draft:
+        description: Create as draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      DRAFT: ${{ inputs.draft || false }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checks (same as CI)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang
+          python3 -m py_compile tools/*.py
+          INC="-Iruntime -Iandroid/app/jni/sdlinc \
+            -Iandroid/app/jni/dxvk/include/native/directx \
+            -Iandroid/app/jni/dxvk/include/native/windows \
+            -Iandroid/app/jni/dxvk/include/native \
+            -Iandroid/app/jni/dxvk/generated \
+            -Iandroid/app/jni/dxvk/src/util -Iandroid/app/jni/dxvk/src/dxvk \
+            -Iandroid/app/jni/dxvk/src/d3d9 -Iandroid/app/jni/dxvk/src/dxso \
+            -Iandroid/app/jni/dxvk/src/wsi -Iandroid/app/jni/dxvk/src/spirv \
+            -Iandroid/app/jni/dxvk/src/vulkan"
+          OBJ="$RUNNER_TEMP/obj"; mkdir -p "$OBJ"
+          for f in runtime/*.c; do
+            clang -c -O1 -std=gnu11 -DGAME_MARVEL -w $INC "$f" -o "$OBJ/$(basename "$f").o"
+          done
+          for f in runtime/*.cpp; do
+            clang++ -c -O2 -std=c++17 -DGAME_MARVEL -DDXVK_NATIVE -w $INC "$f" -o "$OBJ/$(basename "$f").o"
+          done
+          clang -I runtime -DGAME_MARVEL -O1 -Wall \
+            tests/dispatch_cache_test.c runtime/dispatch.c runtime/heap.c \
+            -pthread -o "$RUNNER_TEMP/dispatch_cache_test"
+          "$RUNNER_TEMP/dispatch_cache_test"
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          set -e
+          prev=$(git tag --sort=-v:refname | grep -vx "$TAG" | head -n1 || true)
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            range="$TAG"
+          elif [ -n "$prev" ]; then
+            range="$prev..HEAD"
+          else
+            range="HEAD"
+          fi
+          {
+            echo "# LEGO Marvel Super Heroes for Android $TAG"
+            echo
+            echo "Tag: \`$TAG\` · arm64-v8a · Android 9+ · Vulkan 1.1"
+            echo "Commit: \`$(git rev-parse --short HEAD)\`"
+            echo
+            echo "## Changes since the previous tag"
+            echo
+            if [ -n "$prev" ]; then
+              git log --no-merges --pretty=format:'- %s' "$prev..HEAD" | head -n 50
+            else
+              git log --no-merges --pretty=format:'- %s' -n 30
+            fi
+            echo
+            echo "## Asset"
+            echo
+            echo "This release carries the port source. The APK is built locally"
+            echo "from your own copy of the PC game (the recompiled \`gen/\` tree"
+            echo "is generated from it, see README) and is not built in CI."
+            echo "Attach a local build with:"
+            echo
+            echo '    gh release upload '"$TAG"' LegoMarvel-*.apk'
+            echo
+            echo "The APK is debug-signed and contains no game data."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Publish release
+        shell: bash
+        run: |
+          set -e
+          title="LEGO Marvel Super Heroes for Android $TAG"
+          draft_flag=""
+          [ "$DRAFT" = "true" ] && draft_flag="--draft"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" $draft_flag
+          else
+            gh release create "$TAG" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" $draft_flag --target main
+          fi
+
+      - name: Attach APK if one was provided
+        if: hashFiles('dist/*.apk') != ''
+        shell: bash
+        run: gh release upload "$TAG" dist/*.apk --clobber

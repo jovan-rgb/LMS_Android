@@ -1,0 +1,63 @@
+name: CI
+
+# Compile-checks everything that can be built without the game-derived
+# gen/ tree (which needs the user's own copy of the game, see README):
+# the Python lifter/discovery tools and every host runtime source.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang
+
+      - name: Python tools syntax (pinned deps from README)
+        run: |
+          python3 -m pip install --quiet capstone==5.0.9 pefile==2024.8.26
+          python3 -m py_compile tools/*.py
+          for s in tools/*.sh desktop/*.sh; do sh -n "$s"; done
+
+      - name: Compile runtime sources
+        run: |
+          set -e
+          INC="-Iruntime -Iandroid/app/jni/sdlinc \
+            -Iandroid/app/jni/dxvk/include/native/directx \
+            -Iandroid/app/jni/dxvk/include/native/windows \
+            -Iandroid/app/jni/dxvk/include/native \
+            -Iandroid/app/jni/dxvk/generated \
+            -Iandroid/app/jni/dxvk/src/util -Iandroid/app/jni/dxvk/src/dxvk \
+            -Iandroid/app/jni/dxvk/src/d3d9 -Iandroid/app/jni/dxvk/src/dxso \
+            -Iandroid/app/jni/dxvk/src/wsi -Iandroid/app/jni/dxvk/src/spirv \
+            -Iandroid/app/jni/dxvk/src/vulkan"
+          OBJ="$RUNNER_TEMP/obj"
+          mkdir -p "$OBJ"
+          for f in runtime/*.c; do
+            clang -c -O1 -std=gnu11 -DGAME_MARVEL -w $INC "$f" -o "$OBJ/$(basename "$f").o"
+          done
+          for f in runtime/*.cpp; do
+            clang++ -c -O2 -std=c++17 -DGAME_MARVEL -DDXVK_NATIVE -w $INC "$f" -o "$OBJ/$(basename "$f").o"
+          done
+          echo "compiled $(ls "$OBJ" | wc -l) runtime objects"
+
+      - name: Dispatch cache / heap regression test
+        run: |
+          set -e
+          clang -I runtime -DGAME_MARVEL -O1 -Wall \
+            tests/dispatch_cache_test.c runtime/dispatch.c runtime/heap.c \
+            -pthread -o "$RUNNER_TEMP/dispatch_cache_test"
+          "$RUNNER_TEMP/dispatch_cache_test"

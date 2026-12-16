@@ -172,6 +172,22 @@ uint32_t gvalloc(uint32_t addr, uint32_t size) {
                 return addr;
             }
     }
+    if (addr && addr >= GUEST_VA_BASE && (uint64_t)addr + size <= GUEST_VA_END) {
+        /* Guest asked for this address (MEM_RESERVE): honour it when free
+         * instead of silently allocating somewhere else. */
+        int clash = 0;
+        for (int i = 0; i < g_nregions; i++) {
+            uint32_t b = g_regions[i].base, e = b + g_regions[i].size;
+            if (addr < e && addr + size > b) { clash = 1; break; }
+        }
+        if (!clash && g_nregions < MAX_REGIONS) {
+            g_regions[g_nregions].base = addr;
+            g_regions[g_nregions].size = size;
+            g_nregions++;
+            pthread_mutex_unlock(&g_va_lock);
+            return addr;
+        }
+    }
     uint32_t cand = GUEST_VA_BASE;
     for (;;) {
         int clash = 0;
